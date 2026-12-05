@@ -12,6 +12,10 @@ from PIL import Image, ImageTk
 from lensrail.project import import_frames, load_project, save_project, Stroke
 from lensrail.registration import intersect
 from lensrail.render import COLORS, export_png, render_project, render_strokes
+from lensrail.retouching.history import (
+    add_stroke, begin_round, can_redo, can_undo, effective_strokes,
+    finish_round, redo_round, undo_round,
+)
 from lensrail.samples import make_sample
 from .inspection_panel import InspectionPanel
 from .compare_desk import CompareDesk
@@ -49,6 +53,7 @@ class Desk:
         self._styles()
         self._layout()
         self._menu()
+        self._sync_history_controls()
         root.protocol("WM_DELETE_WINDOW", self.close)
 
     def _styles(self):
@@ -113,8 +118,15 @@ class Desk:
         self.layers.bind("<<ListboxSelect>>", lambda event: self._paint())
         ttk.Label(sidebar, textvariable=self.metadata, style="Muted.TLabel",
                   wraplength=235, justify="left").pack(anchor="w", pady=(11, 10))
-        ttk.Button(sidebar, text="Undo last override or erase",
-                   command=self.undo_override).pack(fill="x", pady=2)
+        self.round_button = ttk.Button(sidebar, text="Begin edit round",
+                                       command=self.toggle_round)
+        self.round_button.pack(fill="x", pady=2)
+        self.undo_button = ttk.Button(sidebar, text="Undo edit round",
+                                      command=self.undo_override)
+        self.undo_button.pack(fill="x", pady=2)
+        self.redo_button = ttk.Button(sidebar, text="Redo edit round",
+                                      command=self.redo_override)
+        self.redo_button.pack(fill="x", pady=2)
         ttk.Button(sidebar, text="Use full shared coverage",
                    command=self.reset_crop).pack(fill="x", pady=2)
         ttk.Button(sidebar, text="Clear alignment",
@@ -245,13 +257,16 @@ class Desk:
                 return False
             path = Path(name)
         try:
-            save_project(self.project, path)
+            project = finish_round(self.project)
+            save_project(project, path)
         except (OSError, ValueError) as error:
             self._failure(error)
             return False
+        self.project = project
         self.project_path = path
         self.dirty = False
         self._title()
+        self._sync_history_controls()
         self.status.set(f"Saved project {path.name}")
         return True
 
@@ -293,9 +308,10 @@ class Desk:
         width, height = result.composite.size
         self.metadata.set(f"Output {width} × {height} px\n"
                           f"Shared coverage {result.coverage}\n"
-                          f"Edit marks {len(project.strokes)}")
+                          f"Edit marks {len(effective_strokes(project))}")
         self._title()
         self._paint()
+        self._sync_history_controls()
 
     def _change(self, project, *, strokes_only=False, reuse_placement=False):
         try:
@@ -324,11 +340,63 @@ class Desk:
             "Inspect": "Click to inspect final and automatic sources at a pixel.",
         }[mode])
 
+    def _is_legacy(self):
+        project = self.project
+        return not project.groups and project.open_group is None
+
+    def _sync_history_controls(self):
+        if self.project is None:
+            for button in (self.round_button, self.undo_button, self.redo_button):
+                button.state(("disabled",))
+            return
+        project = self.project
+        if project.open_group is None:
+            self.round_button.config(text="Begin edit round")
+        else:
+            self.round_button.config(text="Finish edit round")
+        self.round_button.state(("!disabled",))
+        if self._is_legacy():
+            self.undo_button.config(text="Undo last override or erase")
+            self.undo_button.state(("!disabled",) if project.strokes else ("disabled",))
+            self.redo_button.state(("disabled",))
+        else:
+            self.undo_button.config(text="Undo edit round")
+            self.undo_button.state(("!disabled",) if can_undo(project) else ("disabled",))
+            self.redo_button.state(("!disabled",) if can_redo(project) else ("disabled",))
+
+    def toggle_round(self):
+        if self.project is None:
+            return
+        if self.project.open_group is None:
+            self.project = begin_round(self.project)
+            self._sync_history_controls()
+            self.status.set("Edit round open. Overrides and erases now group together.")
+        else:
+            self.project = finish_round(self.project)
+            self._sync_history_controls()
+            self.status.set("Edit round closed. Undo reverts the whole round.")
+
     def undo_override(self):
-        if self.project and self.project.strokes:
-            project = replace(self.project, strokes=self.project.strokes[:-1])
-            if self._change(project, strokes_only=True):
-                self.status.set("Undid the last override or erase.")
+        if self.project is None:
+            return
+        if self._is_legacy():
+            if self.project.strokes:
+                project = replace(self.project, strokes=self.project.strokes[:-1])
+                if self._change(project, strokes_only=True):
+                    self.status.set("Undid the last override or erase.")
+            return
+        if not can_undo(self.project):
+            return
+        project = undo_round(self.project)
+        if self._change(project, strokes_only=True):
+            self.status.set("Undid the latest edit round.")
+
+    def redo_override(self):
+        if self.project is None or self._is_legacy() or not can_redo(self.project):
+            return
+        project = redo_round(self.project)
+        if self._change(project, strokes_only=True):
+            self.status.set("Redid the edit round.")
 
     def reset_crop(self):
         if self.project and self.project.crop is not None:
@@ -436,7 +504,11 @@ class Desk:
                 self.status.set("Draw the edit within the output area.")
                 return
             identity = self.project.layers[self._selected()].id if mode == "Override" else None
-            project = replace(self.project, strokes=(*self.project.strokes, Stroke(box, identity)))
+            stroke = Stroke(box, identity)
+            if self._is_legacy():
+                project = replace(self.project, strokes=(*self.project.strokes, stroke))
+            else:
+                project = add_stroke(begin_round(self.project), stroke)
             if self._change(project, strokes_only=True):
                 self.status.set("Updated the output pixels.")
 

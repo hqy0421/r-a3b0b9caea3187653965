@@ -4,6 +4,7 @@ from hashlib import sha256
 import json
 
 from .project import Project
+from ..retouching.history import effective_strokes
 
 
 def pixels_identity(image) -> str:
@@ -29,6 +30,6 @@ def proof_identity(project: Project, result, source=None) -> str:
         "automatic": pixels_identity(result.automatic),
         "owners": pixels_identity(result.owners),
         "area": result.area,
-        "strokes": [asdict(stroke) for stroke in project.strokes],
+        "strokes": [asdict(stroke) for stroke in effective_strokes(project)],
     }
     return sha256(json.dumps(rendition, ensure_ascii=False, sort_keys=True).encode()).hexdigest()

@@ -31,11 +31,22 @@ class Stroke:
 
 
 @dataclass(frozen=True)
+class StrokeGroup:
+    strokes: tuple[Stroke, ...] = ()
+
+
+@dataclass(frozen=True)
 class Project:
     layers: tuple[Layer, ...]
     anchor: Box | None = None
     crop: Box | None = None
     strokes: tuple[Stroke, ...] = ()
+    # Grouped edit rounds. ``applied`` rounds affect the render; rounds after
+    # it are kept so a redo can restore them. ``open_group`` holds the round
+    # currently being drawn. Legacy projects leave all three at their defaults.
+    groups: tuple[StrokeGroup, ...] = ()
+    applied: int = 0
+    open_group: StrokeGroup | None = None
 
 
 def box_value(data) -> Box:
@@ -85,10 +96,27 @@ def import_frames(paths) -> Project:
     return Project(_load_layers(entries))
 
 
+def _stroke_value(row, ids) -> Stroke:
+    if not isinstance(row, dict) or "box" not in row or "layer_id" not in row:
+        raise ValueError("Each edit mark needs a box and a layer.")
+    identity = row["layer_id"]
+    if identity is not None and identity not in ids:
+        raise ValueError(f"Override uses a missing layer: {identity}")
+    return Stroke(box_value(row["box"]), identity)
+
+
+def _group_value(row, ids) -> StrokeGroup:
+    if not isinstance(row, dict) or not isinstance(row.get("strokes"), list):
+        raise ValueError("Each edit round needs a list of strokes.")
+    strokes = tuple(_stroke_value(item, ids) for item in row["strokes"])
+    return StrokeGroup(strokes)
+
+
 def load_project(path) -> Project:
     path = Path(path).resolve()
     data = json.loads(path.read_text(encoding="utf-8"))
-    if type(data.get("version")) is not int or data["version"] != 1:
+    version = data.get("version")
+    if type(version) is not int or version not in (1, 2):
         raise ValueError("Unsupported LensRail project version.")
     layers = _load_layers([
         (path.parent / row["path"], row["id"], row["label"]) for row in data["layers"]
@@ -98,21 +126,31 @@ def load_project(path) -> Project:
     anchor = None if data["anchor"] is None else box_value(data["anchor"])
     crop = None if data["crop"] is None else box_value(data["crop"])
     ids = {layer.id for layer in layers}
-    strokes = []
-    for row in data["strokes"]:
-        identity = row["layer_id"]
-        if identity is not None and identity not in ids:
-            raise ValueError(f"Override uses a missing layer: {identity}")
-        strokes.append(Stroke(box_value(row["box"]), identity))
-    return Project(layers, anchor, crop, tuple(strokes))
+    strokes = tuple(_stroke_value(row, ids) for row in data["strokes"])
+    if version == 1:
+        return Project(layers, anchor, crop, strokes)
+    if not isinstance(data.get("groups"), list) or type(data.get("applied")) is not int:
+        raise ValueError("The edit history in this project is unreadable.")
+    groups = tuple(_group_value(row, ids) for row in data["groups"])
+    applied = data["applied"]
+    if not 0 <= applied <= len(groups):
+        raise ValueError("The edit history position is outside its rounds.")
+    open_group = None
+    if data.get("open_group") is not None:
+        open_group = _group_value(data["open_group"], ids)
+    return Project(layers, anchor, crop, strokes, groups, applied, open_group)
 
 
 def save_project(project: Project, path) -> None:
     path = Path(path).resolve()
     if any(layer.path == path for layer in project.layers):
         raise ValueError("A project cannot overwrite a source frame.")
+    # An open round with no strokes never became an edit and is not persisted.
+    open_group = project.open_group
+    if open_group is not None and not open_group.strokes:
+        open_group = None
     data = {
-        "version": 1,
+        "version": 2,
         "layers": [
             {"id": layer.id, "label": layer.label,
              "path": os.path.relpath(layer.path, path.parent).replace(os.sep, "/")}
@@ -121,6 +159,13 @@ def save_project(project: Project, path) -> None:
         "anchor": project.anchor,
         "crop": project.crop,
         "strokes": [asdict(stroke) for stroke in project.strokes],
+        "groups": [{"strokes": [asdict(stroke) for stroke in group.strokes]}
+                   for group in project.groups],
+        "applied": project.applied,
+        "open_group": (
+            None if open_group is None
+            else {"strokes": [asdict(stroke) for stroke in open_group.strokes]}
+        ),
     }
     temporary = None
     try:

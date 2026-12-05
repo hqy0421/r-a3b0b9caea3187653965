@@ -9,6 +9,7 @@ from lensrail.focus import automatic_map, compose
 from lensrail.project import Box, Project
 from lensrail.registration import Placement, intersect, register
 from lensrail.retouch import apply_strokes
+from lensrail.retouching.history import effective_strokes
 
 COLORS = (
     (242, 143, 100), (72, 197, 191), (172, 155, 242), (234, 205, 88),
@@ -59,7 +60,7 @@ def render_project(project: Project, placements: tuple[Placement, ...] | None = 
 
 def _finish(project, area, aligned, automatic):
     layer_ids = tuple(layer.id for layer in project.layers)
-    owners = apply_strokes(automatic, area, layer_ids, project.strokes)
+    owners = apply_strokes(automatic, area, layer_ids, effective_strokes(project))
     return owners, compose(aligned, owners)
 
 
